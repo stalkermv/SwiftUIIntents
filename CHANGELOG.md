@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `confirmationDialog(…trigger:)` runs an intent on confirmation and keeps reporting it from the presenting view after dismissal. Supports Boolean, presented-value and item-binding forms, with optional messages.
+
 - `IntentCustomPicker` supporting single (`SelectionValue`), optional (`SelectionValue?`), and multiple (`Set<SelectionValue>`) `CustomPicker` selection
 
 ### Fixed

@@ -31,6 +31,11 @@ When SwiftUI hands over a value, pass a closure that builds the intent:
 
 The overloads that take an intent sit next to SwiftUI's own closure forms.
 
+### Confirming an action
+
+Use a <doc:ConfirmationDialogs> trigger to keep the intent on the presenting
+view, so closing the dialog does not stop reporting its result.
+
 ### Running again while a run is in flight
 
 `onSubmit` and the payload triggers take an ``IntentReentryPolicy``:

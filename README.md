@@ -83,6 +83,7 @@ Every trigger runs an intent from a view and cancels the run when the view is re
 | `.onChange(of: value, initial: false, trigger: intent)` | Run when a value changes; a new value cancels the run in flight |
 | `.task(intent)`, `.task(id: id, intent)` | Run when the view appears (and when `id` changes) |
 | `.refreshable(intent)` | Run on pull to refresh (not on tvOS) |
+| `.confirmationDialog(…, trigger: intent) { label }` | Run an intent on confirmation; report back after the dialog closes |
 | `.onSubmit(of: .text, intent)` | Run when the user submits; a second submit is ignored while one runs |
 | `.onOpenURL { url in Intent(url: url) }` | Build an intent from the URL the app is asked to open |
 | `.onContinueUserActivity("type") { activity in … }` | Build an intent from a user activity |
@@ -95,6 +96,25 @@ The overloads that take an intent sit next to SwiftUI's closure forms, so
 `IntentButton`, `IntentPicker` and `IntentCustomPicker` disable themselves while the intent runs. None draws a
 progress indicator: while an intent runs, `isLoading` is `true` in the environment, and your
 label or `ButtonStyle` draws whatever it wants.
+
+### Confirming an action
+
+```swift
+.confirmationDialog("Delete chat?", isPresented: $isAsking, trigger: DeleteChatIntent(id: chat.id)) {
+    Text("Delete")
+} message: {
+    Text("The chat and its messages can't be restored.")
+}
+.onReceiveIntentError { error in
+    errorMessage = error.localizedDescription
+}
+```
+
+The button defaults to the destructive role; SwiftUI supplies the dismiss
+action. The intent keeps reporting to the presenting view after the dialog
+closes. A `nil` intent disables the button. There are also
+`isPresented:presenting:` and `item:` forms that build the intent from the
+presented value.
 
 ## Reading what happened
 
@@ -165,7 +185,7 @@ cancellation) and `ProgressReportingIntent` (publishes a `Progress`).
 
 ## What is covered
 
-- ✅ `IntentButton`, `IntentPicker`, `IntentCustomPicker`, `IntentToggle`, `onChange(of:initial:trigger:)`, `task`, `refreshable`, `onSubmit`, `onOpenURL`, `onContinueUserActivity`, `fileImporter`, `fileExporter`, `onDisappear` (long-running only)
+- ✅ `IntentButton`, `IntentPicker`, `IntentCustomPicker`, `IntentToggle`, `onChange(of:initial:trigger:)`, `task`, `refreshable`, `onSubmit`, `onOpenURL`, `onContinueUserActivity`, `fileImporter`, `fileExporter`, `confirmationDialog(…trigger:)`, `onDisappear` (long-running only)
 - ✅ Error, value, phase and progress hooks; `IntentHandle`; the three markers; sequential and concurrent composition; `@IntentContext`
 - 🚧 Not yet: `onDelete` / `onMove`, `onReceive`, `onKeyPress`, macOS commands, `Slider` and `Stepper`, `DatePicker` and `ColorPicker`, `onLongPressGesture`
 - ❌ Not planned: `onAppear` (use `task`), `onTapGesture` (use `IntentButton`), `onHover`, `onDrop`, scroll and geometry observers, running an intent from code that has no view, a report to the screen after a view is gone, retry and queueing of intents across launches, Siri and App Intents
