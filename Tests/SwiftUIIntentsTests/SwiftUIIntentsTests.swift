@@ -1,7 +1,6 @@
 import Combine
 import SwiftUI
 import Testing
-import ViewInspector
 @_spi(Testing) @testable import SwiftUIIntents
 
 @MainActor
@@ -172,29 +171,37 @@ struct SwiftUIIntentsTests {
     @Test("onReceiveIntentError emits every repeated failure", .timeLimit(.minutes(1)))
     func receiveIntentErrorEmitsEveryRepeatedFailure() async throws {
         let recorder = ErrorRecorder()
-        var events = recorder.receivedEvents.makeAsyncIterator()
         let model = ErrorPreferenceModel()
         let view = ErrorObservationHarness(model: model, recorder: recorder)
 
-        ViewHosting.host(view: view)
-        defer { ViewHosting.expel() }
+        try await withHostedView(view) {
+            model.emit(.sameMessage)
+            let firstEmission = await recorder.receivedEvents.next()
+            try #require(firstEmission == SampleError.sameMessage.localizedDescription)
+            #expect(recorder.receivedErrors == [SampleError.sameMessage.localizedDescription])
+            try #require(await recorder.changedEvents.next() == SampleError.sameMessage.localizedDescription)
 
-        model.emitSameError()
-        let firstEmission = await events.next()
-        try #require(firstEmission == SampleError.sameMessage.localizedDescription)
-        #expect(recorder.receivedErrors == [SampleError.sameMessage.localizedDescription])
+            model.emit(.sameMessage)
+            let secondEmission = await recorder.receivedEvents.next()
+            try #require(secondEmission == SampleError.sameMessage.localizedDescription)
+            #expect(
+                recorder.receivedErrors
+                    == [
+                        SampleError.sameMessage.localizedDescription,
+                        SampleError.sameMessage.localizedDescription
+                    ]
+            )
+            #expect(recorder.changedErrors == [SampleError.sameMessage.localizedDescription])
 
-        model.emitSameError()
-        let secondEmission = await events.next()
-        try #require(secondEmission == SampleError.sameMessage.localizedDescription)
-        #expect(
-            recorder.receivedErrors
-                == [
-                    SampleError.sameMessage.localizedDescription,
-                    SampleError.sameMessage.localizedDescription
-                ]
-        )
-        #expect(recorder.changedErrors == [SampleError.sameMessage.localizedDescription])
+            // A later distinct error gives the change hook its own causal
+            // endpoint, even if the two preference callbacks interleave.
+            model.emit(.differentMessage)
+            try #require(await recorder.changedEvents.next() == SampleError.differentMessage.localizedDescription)
+            #expect(recorder.changedErrors == [
+                SampleError.sameMessage.localizedDescription,
+                SampleError.differentMessage.localizedDescription,
+            ])
+        }
     }
 
     @Test("onChange(of:initial:trigger:) runs on appear only with initial, and again on change",
@@ -202,21 +209,17 @@ struct SwiftUIIntentsTests {
     func onChangeTriggerExecutesIntent() async throws {
         let model = TriggerModel()
         let recorder = TriggerRecorder()
-        var executions = recorder.executions.makeAsyncIterator()
         let view = TriggerHarness(model: model, recorder: recorder)
 
-        ViewHosting.host(view: view)
-        defer { ViewHosting.expel() }
+        try await withHostedView(view) {
+            try #require(await recorder.executions.next() == 0)
+            #expect(recorder.count == 1)
 
-        let initialExecution = await executions.next()
-        try #require(initialExecution == 0)
-        #expect(recorder.count == 1)
+            model.value = 1
 
-        model.value = 1
-
-        let secondExecution = await executions.next()
-        try #require(secondExecution == 1)
-        #expect(recorder.count == 2)
+            try #require(await recorder.executions.next() == 1)
+            #expect(recorder.count == 2)
+        }
     }
 
     private func makeContext() -> IntentContextContainer {
@@ -226,21 +229,21 @@ struct SwiftUIIntentsTests {
 
 @MainActor
 private final class ErrorRecorder {
-    var changedErrors: [String] = []
+    private(set) var changedErrors: [String] = []
     private(set) var receivedErrors: [String] = []
+    let changedEvents = TestEvents<String>()
+    let receivedEvents = TestEvents<String>()
 
-    private let events = AsyncStream<String>.makeStream()
-
-    var receivedEvents: AsyncStream<String> { events.stream }
+    func change(_ error: any Error) {
+        let description = error.localizedDescription
+        changedErrors.append(description)
+        changedEvents.send(description)
+    }
 
     func receive(_ error: any Error) {
         let description = error.localizedDescription
         receivedErrors.append(description)
-        events.continuation.yield(description)
-    }
-
-    deinit {
-        events.continuation.finish()
+        receivedEvents.send(description)
     }
 }
 
@@ -255,7 +258,7 @@ private struct ErrorObservationHarness: View {
         .preference(key: IntentErrorEventPreferenceKey.self, value: model.errorEvent)
         .onChangeIntentError { error in
             if let error {
-                recorder.changedErrors.append(error.localizedDescription)
+                recorder.change(error)
             }
         }
         .onReceiveIntentError { error in
@@ -269,9 +272,9 @@ private final class ErrorPreferenceModel: ObservableObject {
     @Published private(set) var changeError: IntentErrorPreferenceKey.EquatableError?
     @Published private(set) var errorEvent: IntentErrorEvent?
 
-    func emitSameError() {
-        changeError = .init(SampleError.sameMessage)
-        errorEvent = .init(error: SampleError.sameMessage)
+    func emit(_ error: SampleError) {
+        changeError = .init(error)
+        errorEvent = .init(error: error)
     }
 }
 
@@ -280,17 +283,11 @@ private final class TriggerRecorder {
     private(set) var count = 0
 
     // Buffer the initial run even if SwiftUI executes it during hosting.
-    private let events = AsyncStream<Int>.makeStream()
-
-    var executions: AsyncStream<Int> { events.stream }
+    let executions = TestEvents<Int>()
 
     func increment(value: Int) {
         count += 1
-        events.continuation.yield(value)
-    }
-
-    deinit {
-        events.continuation.finish()
+        executions.send(value)
     }
 }
 
@@ -334,30 +331,37 @@ private struct ContextAwareIntent: Intent {
 
 private struct CountingIntent: Intent {
     let recorder: TriggerRecorder
-    let value: Int
-
-    init(recorder: TriggerRecorder, value: Int = 0) {
-        self.recorder = recorder
-        self.value = value
-    }
+    var value = 0
+    var gate: TestGate? = nil
 
     func perform(context _: Context) async throws -> String {
         recorder.increment(value: value)
-        return "done"
+        try await gate?.wait()
+        return String(value)
     }
 }
 
 private enum SampleError: LocalizedError, Sendable {
     case sameMessage
+    case differentMessage
 
     var errorDescription: String? {
-        "The operation failed."
+        switch self {
+        case .sameMessage: "The operation failed."
+        case .differentMessage: "Another operation failed."
+        }
     }
 }
 
 @MainActor
 private final class RenderCounter {
+    let evaluations = TestEvents<Int>()
     var bodyEvaluations = 0
+
+    func record(_ tick: Int) {
+        bodyEvaluations += 1
+        evaluations.send(tick)
+    }
 }
 
 @MainActor
@@ -371,24 +375,25 @@ private struct RenderProbe: View {
     let counter: RenderCounter
 
     var body: some View {
-        counter.bodyEvaluations += 1
+        counter.record(tick.value)
         return Text("tick \(tick.value)")
     }
 }
 
 @MainActor
 struct HostedViewHarnessTests {
-    @Test("Hosting re-evaluates body when observed state changes")
+    @Test("Hosting re-evaluates body when observed state changes", .timeLimit(.minutes(1)))
     func harnessReRenders() async throws {
         let tick = RenderTick()
         let counter = RenderCounter()
 
-        await withHostedView(RenderProbe(tick: tick, counter: counter)) { handle in
+        try await withHostedView(RenderProbe(tick: tick, counter: counter)) {
+            try #require(await counter.evaluations.next() == 0)
             let initial = counter.bodyEvaluations
             #expect(initial >= 1, "the view should have rendered at least once when mounted")
 
             tick.value = 1
-            await handle.render()
+            while try #require(await counter.evaluations.next()) == 0 {}
 
             #expect(
                 counter.bodyEvaluations > initial,
@@ -412,51 +417,28 @@ struct TestingExecutorContextTests {
     }
 }
 
-private struct SlowIntent: Intent {
-    /// Signalled on entry, immediately before the long sleep, so a test can
-    /// cancel at a moment when the intent is *known* to be running instead of
-    /// guessing with a wall-clock sleep.
-    let didStart: AsyncStream<Void>.Continuation
-
-    func perform(context: Context) async throws -> String {
-        didStart.yield()
-        didStart.finish()
-        try await Task.sleep(nanoseconds: 5_000_000_000)
-        return "never"
-    }
-}
-
 @MainActor
 struct CancellationTests {
-    @Test("A cancelled intent is not reported as a failure")
+    @Test("A cancelled intent is not reported as a failure", .timeLimit(.minutes(1)))
     func cancellationIsNotAFailure() async throws {
         let executor = IntentExecutor<String>()
-        let (didStart, didStartContinuation) = AsyncStream<Void>.makeStream()
-        let intent: any Intent<String> = SlowIntent(didStart: didStartContinuation)
+        let probe = RunProbe()
+        let gate = TestGate()
+        defer { gate.open() }
+        let intent = ProbeIntent(probe: probe, label: "in flight", gate: gate)
         let context = IntentContextContainer(environment: EnvironmentValues())
 
         let task = Task { @MainActor in
             await executor.perform(intent, context: context)
         }
 
-        // Wait for the intent to say it is inside `perform` rather than sleeping
-        // for a guessed interval: under load a fixed sleep can elapse before the
-        // intent ever starts, and the test would then cancel nothing and pass
-        // vacuously. The 5 s sleep below the signal guarantees the intent cannot
-        // finish on its own, so the only way out is cancellation.
-        var didStartIterator = didStart.makeAsyncIterator()
-        let started: Void? = await didStartIterator.next()
-        try #require(started != nil, "SlowIntent never entered perform(context:), so nothing was cancelled")
-
+        try #require(await probe.starts.next() == "in flight", "perform never started, so nothing was cancelled")
         task.cancel()
-        _ = await task.value
+        try #require(await probe.cancellations.next() == "in flight")
+        await task.value
 
         #expect(executor.latestErrorEvent == nil, "cancellation must not emit a user-facing error event")
 
-        // Assert the state positively. A cancelled run must land on `.idle`;
-        // `.success("never")` would mean cancellation stopped propagating and
-        // the intent ran to completion, and `.failure` would mean cancellation
-        // is being reported to the user again.
         guard case .idle = executor.state else {
             Issue.record("a cancelled intent must leave the executor in .idle, got \(executor.state)")
             return
@@ -512,42 +494,73 @@ struct PreferenceReduceTests {
     }
 }
 
-@MainActor
-private final class ReRenderTick: ObservableObject {
-    @Published var value = 0
+/// Each revision is a different parent body, but the input intentionally
+/// stays equal. A comparison is a witness that the trigger saw that rebuild,
+/// not just that the test changed the parent's model.
+private struct StableTriggerInput: Equatable {
+    let revision: Int
+    let comparisons: TestEvents<Int>
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        if lhs.revision != rhs.revision {
+            lhs.comparisons.send(max(lhs.revision, rhs.revision))
+        }
+        return true
+    }
 }
 
 @MainActor
 private struct TriggerLifetimeParent: View {
-    @ObservedObject var tick: ReRenderTick
+    @ObservedObject var tick: RenderTick
     let recorder: TriggerRecorder
+    let comparisons: TestEvents<Int>
+    let completed: TestEvents<String>
+    let gate: TestGate
 
     var body: some View {
-        // The child is rebuilt on every evaluation of this body, the real-world
-        // shape. Its trigger state has to live in SwiftUI storage, not in the value.
+        // The child is rebuilt on every evaluation of the parent body.
         Text("tick \(tick.value)")
-            .onChange(of: "stable", initial: true, trigger: CountingIntent(recorder: recorder))
+            .onChange(
+                of: StableTriggerInput(revision: tick.value, comparisons: comparisons),
+                initial: true, trigger: CountingIntent(recorder: recorder, value: tick.value, gate: gate)
+            )
+            .onChangeIntentValue(of: CountingIntent.self) { value, _ in
+                completed.send(value)
+            }
     }
 }
 
 @MainActor
 struct TriggerLifetimeTests {
-    @Test("A trigger keeps its state when the parent rebuilds it")
+    @Test("A trigger keeps its state when the parent rebuilds it", .timeLimit(.minutes(1)))
     func triggerStateSurvivesParentRebuild() async throws {
-        let tick = ReRenderTick()
+        let tick = RenderTick()
         let recorder = TriggerRecorder()
+        let comparisons = TestEvents<Int>()
+        let completed = TestEvents<String>()
+        let gate = TestGate()
+        defer { gate.open() }
 
-        await withHostedView(TriggerLifetimeParent(tick: tick, recorder: recorder)) { handle in
-            let ranOnce = await renderUntil(handle) { recorder.count == 1 }
-            #expect(ranOnce, "the trigger never ran on appear with initial: true")
+        try await withHostedView(
+            TriggerLifetimeParent(tick: tick, recorder: recorder, comparisons: comparisons, completed: completed, gate: gate)
+        ) {
+            try #require(await recorder.executions.next() == 0, "the trigger never ran on appear with initial: true")
+            #expect(recorder.count == 1)
 
-            for i in 1...3 {
-                tick.value = i
-                await handle.render()
+            var observed = 0
+            for revision in 1...3 {
+                tick.value = revision
+                while observed < revision {
+                    observed = try #require(await comparisons.next())
+                }
+                #expect(observed == revision)
             }
 
-            // If the trigger's state were rebuilt with the view, `initial: true`
-            // would run the intent again after each rebuild.
+            // A replacement run on this trigger would cancel the held run.
+            // The actual value hook after three comparisons proves the original
+            // run and its SwiftUI reporting path survived those rebuilds.
+            gate.open()
+            try #require(await completed.next() == "0")
             #expect(recorder.count == 1, "the intent ran \(recorder.count) times across rebuilds")
         }
     }
@@ -555,13 +568,24 @@ struct TriggerLifetimeTests {
 
 @MainActor
 private final class ButtonErrorRecorder {
-    var changedErrors: [String] = []
-    var receivedErrors: [String] = []
+    let changes = TestEvents<String>()
+    let receipts = TestEvents<String>()
+    private(set) var changedErrors: [String] = []
+    private(set) var receivedErrors: [String] = []
+
+    func change(_ error: any Error) {
+        changedErrors.append(error.localizedDescription)
+        changes.send(error.localizedDescription)
+    }
+
+    func receive(_ error: any Error) {
+        receivedErrors.append(error.localizedDescription)
+        receipts.send(error.localizedDescription)
+    }
 }
 
-/// A failing trigger next to an idle `IntentButton`, the shape the sibling-erasure
-/// defect appears in. The idle button publishes nothing to either preference key
-/// and must not erase its sibling's failure as SwiftUI folds the two children.
+/// A failing trigger next to an idle IntentButton. The idle button must not
+/// erase its sibling's failure as SwiftUI folds the two children.
 @MainActor
 private struct TwoTriggerHarness: View {
     let recorder: ButtonErrorRecorder
@@ -576,47 +600,24 @@ private struct TwoTriggerHarness: View {
         }
         .onChangeIntentError { error in
             if let error {
-                recorder.changedErrors.append(error.localizedDescription)
+                recorder.change(error)
             }
         }
         .onReceiveIntentError { error in
-            recorder.receivedErrors.append(error.localizedDescription)
+            recorder.receive(error)
         }
     }
-}
-
-/// Renders until `condition` holds, or the deadline passes.
-@MainActor
-private func renderUntil(
-    _ handle: HostedHandle,
-    timeout: Duration = .seconds(2),
-    _ condition: @MainActor () -> Bool
-) async -> Bool {
-    let deadline = ContinuousClock.now + timeout
-
-    while ContinuousClock.now < deadline {
-        if condition() {
-            return true
-        }
-        await handle.render()
-        await Task.yield()
-    }
-
-    return condition()
 }
 
 @MainActor
 struct IntentButtonTests {
-    @Test("A failing trigger reports its error past an idle IntentButton sibling")
+    @Test("A failing trigger reports its error past an idle IntentButton sibling", .timeLimit(.minutes(1)))
     func failingTriggerReportsErrorPastIdleSibling() async throws {
         let recorder = ButtonErrorRecorder()
 
-        await withHostedView(TwoTriggerHarness(recorder: recorder)) { handle in
-            let arrived = await renderUntil(handle) {
-                !recorder.changedErrors.isEmpty && !recorder.receivedErrors.isEmpty
-            }
-
-            #expect(arrived, "the failing trigger's error never reached the handlers on the container")
+        try await withHostedView(TwoTriggerHarness(recorder: recorder)) {
+            try #require(await recorder.changes.next() != nil, "the error never reached onChangeIntentError")
+            try #require(await recorder.receipts.next() != nil, "the error never reached onReceiveIntentError")
             #expect(
                 recorder.changedErrors == [SampleError.sameMessage.localizedDescription],
                 "onChangeIntentError saw \(recorder.changedErrors)"
@@ -629,9 +630,18 @@ struct IntentButtonTests {
     }
 }
 
+@MainActor
 private final class RawErrorRecorder {
-    /// Every value `onChangeIntentError` delivered; a delivered `nil` is "nil".
-    var calls: [String] = []
+    let changes = TestEvents<String>()
+    let successes = TestEvents<String>()
+    /// Every value onChangeIntentError delivered; a delivered nil is "nil".
+    private(set) var calls: [String] = []
+
+    func change(_ error: (any Error)?) {
+        let description = error?.localizedDescription ?? "nil"
+        calls.append(description)
+        changes.send(description)
+    }
 }
 
 private struct ToggledIntent: Intent {
@@ -645,62 +655,54 @@ private struct ToggledIntent: Intent {
     }
 }
 
-private struct ErrorTriggerHarness: View {
-    let tick: Int
-    let failsFirst: Bool
+private struct ErrorTriggerParent: View {
+    @ObservedObject var model: RenderTick
+    let failingTick: Int
     let recorder: RawErrorRecorder
 
     var body: some View {
         Text("run")
-            .onChange(of: tick, initial: true, trigger: ToggledIntent(fails: failsFirst && tick == 0))
+            .onChange(of: model.value, initial: true, trigger: ToggledIntent(fails: model.value == failingTick))
             .onChangeIntentError { error in
-                recorder.calls.append(error?.localizedDescription ?? "nil")
+                recorder.change(error)
+            }
+            .onChangeIntentValue(of: ToggledIntent.self) { value, _ in
+                recorder.successes.send(value)
             }
     }
 }
 
 @MainActor
-private final class TickModel: ObservableObject {
-    @Published var tick = 0
-}
-
-private struct ErrorTriggerParent: View {
-    @ObservedObject var model: TickModel
-    let failsFirst: Bool
-    let recorder: RawErrorRecorder
-
-    var body: some View {
-        ErrorTriggerHarness(tick: model.tick, failsFirst: failsFirst, recorder: recorder)
-    }
-}
-
-@MainActor
+@Suite(.timeLimit(.minutes(1)))
 struct ChangeIntentErrorTests {
     @Test("onChangeIntentError is not called with nil when the view appears")
-    func noNilOnAppear() async {
-        let model = TickModel()
+    func noNilOnAppear() async throws {
+        let model = RenderTick()
         let recorder = RawErrorRecorder()
 
-        await withHostedView(ErrorTriggerParent(model: model, failsFirst: false, recorder: recorder)) { handle in
-            await handle.render()
-            await handle.render()
+        try await withHostedView(ErrorTriggerParent(model: model, failingTick: 1, recorder: recorder)) {
+            try #require(await recorder.successes.next() == "ok")
             #expect(recorder.calls.isEmpty, "the handler ran on appear with \(recorder.calls)")
+
+            // The same hook must report the later real error first. Any
+            // spurious initial nil would precede it in this buffered stream.
+            model.value = 1
+            try #require(await recorder.changes.next() == SampleError.sameMessage.localizedDescription)
+            #expect(recorder.calls == [SampleError.sameMessage.localizedDescription])
         }
     }
 
     @Test("onChangeIntentError reports an error and then reports it cleared")
-    func reportsErrorThenClear() async {
-        let model = TickModel()
+    func reportsErrorThenClear() async throws {
+        let model = RenderTick()
         let recorder = RawErrorRecorder()
 
-        await withHostedView(ErrorTriggerParent(model: model, failsFirst: true, recorder: recorder)) { handle in
-            let failed = await renderUntil(handle) { !recorder.calls.isEmpty }
-            #expect(failed)
+        try await withHostedView(ErrorTriggerParent(model: model, failingTick: 0, recorder: recorder)) {
+            try #require(await recorder.changes.next() == SampleError.sameMessage.localizedDescription)
             #expect(recorder.calls == [SampleError.sameMessage.localizedDescription])
 
-            model.tick = 1
-            let cleared = await renderUntil(handle) { recorder.calls.count == 2 }
-            #expect(cleared)
+            model.value = 1
+            try #require(await recorder.changes.next() == "nil")
             #expect(recorder.calls == [SampleError.sameMessage.localizedDescription, "nil"])
         }
     }

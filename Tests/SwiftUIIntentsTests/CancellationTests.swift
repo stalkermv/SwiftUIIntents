@@ -2,165 +2,160 @@ import SwiftUI
 import Testing
 @_spi(Testing) @testable import SwiftUIIntents
 
-// MARK: - Fixtures
-
-@MainActor
-private final class Probe {
-    var started: [String] = []
-    var finished: [String] = []
-    var cancelled: [String] = []
-}
-
-/// Sleeps for `delay` and records whether the run started, finished or was cancelled.
-@MainActor
-private func probeRun(_ probe: Probe, _ label: String, _ delay: Duration) async throws -> String {
-    probe.started.append(label)
-    do {
-        try await Task.sleep(for: delay)
-    } catch {
-        probe.cancelled.append(label)
-        throw error
-    }
-    probe.finished.append(label)
-    return label
-}
-
-private struct ProbeIntent: Intent {
-    let probe: Probe
-    let label: String
-    var delay: Duration = .seconds(30)
-
-    func perform(context: Context) async throws -> String {
-        try await probeRun(probe, label, delay)
-    }
-
-    var identifier: String { label }
-}
-
-private struct ProbeLongIntent: LongRunningIntent {
-    let probe: Probe
-    let label: String
-    var delay: Duration = .seconds(30)
-
-    func perform(context: Context) async throws -> String {
-        try await probeRun(probe, label, delay)
-    }
-
-    var identifier: String { label }
-}
-
 @MainActor
 private func makeContext() -> IntentContextContainer {
     IntentContextContainer(environment: EnvironmentValues())
 }
 
-@MainActor
-private func waitFor(_ timeout: Duration = .seconds(20), _ condition: @MainActor () -> Bool) async -> Bool {
-    let deadline = ContinuousClock.now + timeout
-    while ContinuousClock.now < deadline {
-        if condition() { return true }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
-    return condition()
-}
-
-/// Gives a run that should not happen time to show up.
-private func settle() async {
-    try? await Task.sleep(for: .milliseconds(200))
-}
-
 // MARK: - Task owner
 
 @MainActor
-@Suite("Task owner teardown")
+@Suite("Task owner teardown", .timeLimit(.minutes(1)))
 struct TaskOwnerTeardownTests {
     @Test("Releasing the owner cancels the run in flight and every queued run")
-    func releaseCancelsQueuedRuns() async {
-        let probe = Probe()
+    func releaseCancelsQueuedRuns() async throws {
+        let probe = RunProbe()
+        let gate = TestGate()
+        defer { gate.open() }
         var host: IntentRunHost<String>? = IntentRunHost<String>()
         let env = EnvironmentValues()
 
-        host?.start(ProbeIntent(probe: probe, label: "a"), environment: env, policy: .queue)
-        host?.start(ProbeIntent(probe: probe, label: "b", delay: .milliseconds(10)), environment: env, policy: .queue)
-        host?.start(ProbeIntent(probe: probe, label: "c", delay: .milliseconds(10)), environment: env, policy: .queue)
-        #expect(await waitFor { probe.started == ["a"] })
+        host?.start(
+            ProbeIntent(probe: probe, label: "a", gate: gate),
+            environment: env, policy: .queue
+        )
+        for label in ["b", "c"] {
+            host?.start(
+                ProbeIntent(probe: probe, label: label, retirement: probe.retirement(label)),
+                environment: env, policy: .queue
+            )
+        }
+        try #require(await probe.starts.next() == "a")
+        #expect(probe.started == ["a"])
 
         host = nil
-        #expect(await waitFor { probe.cancelled == ["a"] })
-        await settle()
-
+        try #require(await probe.cancellations.next() == "a")
+        #expect(probe.cancelled == ["a"])
+        // These are the queued intents themselves, not merely a notification
+        // from the first run. Neither can start after its capture was released.
+        let first = try #require(await probe.retirements.next())
+        let second = try #require(await probe.retirements.next())
+        #expect(Set([first, second]) == ["b", "c"])
         #expect(probe.started == ["a"], "queued runs must not start after teardown")
         #expect(probe.finished.isEmpty)
     }
 
     @Test("cancel() stops the run in flight and drops the queued ones")
-    func cancelDropsQueuedRuns() async {
+    func cancelDropsQueuedRuns() async throws {
         let owner = IntentTaskOwner()
-        let probe = Probe()
+        let probe = RunProbe()
+        let gate = TestGate()
+        defer { gate.open() }
 
-        owner.start(policy: .queue) { _ = try? await probeRun(probe, "a", .seconds(30)) }
-        owner.start(policy: .queue) { _ = try? await probeRun(probe, "b", .milliseconds(10)) }
-        #expect(await waitFor { probe.started == ["a"] })
+        owner.start(policy: .queue) {
+            _ = try? await probe.run("a", gate: gate)
+        }
+        owner.start(policy: .queue) { [retirement = probe.retirement("b")] in
+            defer { withExtendedLifetime(retirement) {} }
+            _ = try? await probe.run("b", gate: nil)
+        }
+        try #require(await probe.starts.next() == "a")
+        #expect(probe.started == ["a"])
 
         owner.cancel()
-        #expect(await waitFor { !owner.isRunning })
-        await settle()
-
+        try #require(await probe.retirements.next() == "b")
+        #expect(!owner.isRunning)
         #expect(probe.started == ["a"])
         #expect(probe.cancelled == ["a"])
     }
 
     @Test("A queued run still starts after the previous one finishes")
-    func queueStillRunsInOrder() async {
+    func queueStillRunsInOrder() async throws {
         let owner = IntentTaskOwner()
-        let probe = Probe()
+        let probe = RunProbe()
+        let gate = TestGate()
+        defer { gate.open() }
 
-        owner.start(policy: .queue) { _ = try? await probeRun(probe, "a", .milliseconds(30)) }
-        owner.start(policy: .queue) { _ = try? await probeRun(probe, "b", .milliseconds(10)) }
+        owner.start(policy: .queue) {
+            _ = try? await probe.run("a", gate: gate)
+        }
+        owner.start(policy: .queue) { [retirement = probe.retirement("b")] in
+            defer { withExtendedLifetime(retirement) {} }
+            _ = try? await probe.run("b", gate: nil)
+        }
+        try #require(await probe.starts.next() == "a")
+        #expect(probe.started == ["a"])
+        gate.open()
 
-        #expect(await waitFor { probe.finished == ["a", "b"] })
-        #expect(await waitFor { !owner.isRunning })
+        try #require(await probe.retirements.next() == "b")
+        #expect(probe.started == ["a", "b"])
+        #expect(probe.finished == ["a", "b"])
+        #expect(probe.transitions == [.started("a"), .finished("a"), .started("b"), .finished("b")])
+        #expect(!owner.isRunning)
     }
 }
 
 // MARK: - Supersession
 
 @MainActor
-@Suite("Superseded runs")
+@Suite("Superseded runs", .timeLimit(.minutes(1)))
 struct SupersessionTests {
     @Test("cancelAndRestart cancels a long-running run it replaces")
-    func restartCancelsLongRunning() async {
-        let probe = Probe()
+    func restartCancelsLongRunning() async throws {
+        let probe = RunProbe()
         let host = IntentRunHost<String>()
         let env = EnvironmentValues()
+        let gate = TestGate()
+        defer { gate.open() }
 
-        host.start(ProbeLongIntent(probe: probe, label: "old"), environment: env, policy: .cancelAndRestart)
-        #expect(await waitFor { probe.started == ["old"] })
-        host.start(ProbeLongIntent(probe: probe, label: "new", delay: .milliseconds(20)), environment: env, policy: .cancelAndRestart)
+        // Pass the old intent without retaining it in the test. Its retirement
+        // is downstream of old executor unbind and registry cleanup.
+        let oldID = startOldRun()
+        try #require(await probe.starts.next() == "old")
+        #expect(probe.started == ["old"])
+        #expect(LongRunningIntentRegistry.shared.activeIdentifiers.contains(oldID))
+        host.start(
+            ProbeLongIntent(probe: probe, label: "new", retirement: probe.retirement("new")),
+            environment: env, policy: .cancelAndRestart
+        )
 
-        #expect(await waitFor { probe.finished == ["new"] })
-        #expect(await waitFor { probe.cancelled == ["old"] })
-        #expect(await waitFor { host.executor.phase == .finished })
-        #expect(await waitFor { !LongRunningIntentRegistry.shared.activeIdentifiers.contains("old") })
+        try #require(await probe.finishes.next() == "new")
+        #expect(probe.finished == ["new"])
+        try #require(await probe.cancellations.next() == "old")
+        #expect(probe.cancelled == ["old"])
+        let first = try #require(await probe.retirements.next())
+        let second = try #require(await probe.retirements.next())
+        #expect(Set([first, second]) == ["old", "new"])
+        #expect(host.executor.phase == .finished)
+        #expect(!LongRunningIntentRegistry.shared.activeIdentifiers.contains(oldID))
+
+        func startOldRun() -> String {
+            let intent = ProbeLongIntent(probe: probe, label: "old", gate: gate, retirement: probe.retirement("old"))
+            host.start(intent, environment: env, policy: .cancelAndRestart)
+            return intent.identifier
+        }
     }
 
     @Test("A new run on the same executor cancels a long-running run in flight, as task(id:) does")
-    func newRunCancelsLongRunning() async {
-        let probe = Probe()
+    func newRunCancelsLongRunning() async throws {
+        let probe = RunProbe()
         let executor = IntentExecutor<String>()
+        let gate = TestGate()
+        defer { gate.open() }
 
-        // Each task stands in for one `task(id:)` body. SwiftUI cancels the old
-        // body when the id changes; for a long-running intent that alone does
-        // not stop the run, so the new run has to.
+        // Each task stands in for one task(id:) body. Cancelling the old view
+        // body alone does not stop a long-running intent: the replacement does.
         let old = Task { @MainActor in
-            await executor.perform(ProbeLongIntent(probe: probe, label: "old"), context: makeContext())
+            await executor.perform(ProbeLongIntent(probe: probe, label: "old", gate: gate), context: makeContext())
         }
-        #expect(await waitFor { probe.started == ["old"] })
+        try #require(await probe.starts.next() == "old")
+        #expect(probe.started == ["old"])
         old.cancel()
 
         let new = Task { @MainActor in
-            await executor.perform(ProbeLongIntent(probe: probe, label: "new", delay: .milliseconds(20)), context: makeContext())
+            await executor.perform(ProbeLongIntent(probe: probe, label: "new"), context: makeContext())
         }
+        try #require(await probe.cancellations.next() == "old")
         await old.value
         await new.value
 
@@ -171,15 +166,19 @@ struct SupersessionTests {
     }
 
     @Test("A long-running run still outlives the view when nothing replaces it")
-    func teardownLeavesLongRunningAlone() async {
-        let probe = Probe()
+    func teardownLeavesLongRunningAlone() async throws {
+        let probe = RunProbe()
         let executor = IntentExecutor<String>()
+        let gate = TestGate()
+        defer { gate.open() }
 
         let task = Task { @MainActor in
-            await executor.perform(ProbeLongIntent(probe: probe, label: "save", delay: .milliseconds(150)), context: makeContext())
+            await executor.perform(ProbeLongIntent(probe: probe, label: "save", gate: gate), context: makeContext())
         }
-        #expect(await waitFor { probe.started == ["save"] })
+        try #require(await probe.starts.next() == "save")
+        #expect(probe.started == ["save"])
         task.cancel()
+        gate.open()
         await task.value
 
         #expect(probe.finished == ["save"])
@@ -190,31 +189,47 @@ struct SupersessionTests {
 // MARK: - Handle binding
 
 @MainActor
-@Suite("Handle binding across runs")
+@Suite("Handle binding across runs", .timeLimit(.minutes(1)))
 struct HandleBindingTests {
     @Test("An old run that finishes late leaves the handle bound to its replacement")
-    func lateFinishKeepsReplacementBound() async {
-        let probe = Probe()
+    func lateFinishKeepsReplacementBound() async throws {
+        let probe = RunProbe()
         let executor = IntentExecutor<String>()
         let handle = IntentHandle<ProbeIntent>()
+        let oldGate = TestGate()
+        let oldCleanup = TestGate()
+        let newGate = TestGate()
+        defer {
+            oldGate.open()
+            oldCleanup.open()
+            newGate.open()
+        }
 
         let old = Task { @MainActor in
-            await executor.perform(ProbeIntent(probe: probe, label: "old"), context: makeContext(), handle: handle)
+            await executor.perform(
+                ProbeIntent(probe: probe, label: "old", gate: oldGate, holdCancellation: oldCleanup),
+                context: makeContext(), handle: handle
+            )
         }
-        #expect(await waitFor { probe.started == ["old"] })
+        try #require(await probe.starts.next() == "old")
+        #expect(probe.started == ["old"])
 
         let new = Task { @MainActor in
-            await executor.perform(ProbeIntent(probe: probe, label: "new"), context: makeContext(), handle: handle)
+            await executor.perform(
+                ProbeIntent(probe: probe, label: "new", gate: newGate), context: makeContext(), handle: handle
+            )
         }
-        #expect(await waitFor { probe.started == ["old", "new"] })
+        try #require(await probe.starts.next() == "new")
+        #expect(probe.started == ["old", "new"])
+        try #require(await probe.cancellations.next() == "old")
 
-        // The old run finishes after the new one has bound the handle.
+        // Release the old run only after the replacement is bound and inside perform.
         old.cancel()
+        oldCleanup.open()
         await old.value
 
         handle.cancel()
-        let stopped = await waitFor(.seconds(5)) { probe.cancelled.contains("new") }
-        #expect(stopped, "the handle no longer reached the run in flight")
+        try #require(await probe.cancellations.next() == "new", "the handle no longer reached the run in flight")
         await new.value
 
         #expect(probe.finished.isEmpty)
