@@ -26,7 +26,7 @@ Add `SwiftUIIntents` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/stalkermv/SwiftUIIntents.git", from: "2.0.0-beta.1")
+    .package(url: "https://github.com/stalkermv/SwiftUIIntents.git", from: "2.0.0-beta.2")
 ],
 targets: [
     .target(
@@ -66,7 +66,7 @@ struct ComposerView: View {
 }
 ```
 
-The current release is a pre-release (`2.0.0-beta.1`). Swift Package Manager only
+The current release is a pre-release (`2.0.0-beta.2`). Swift Package Manager only
 resolves a pre-release when the requirement names one, which is why the snippet above
 does not use `from: "1.0.0"`.
 
