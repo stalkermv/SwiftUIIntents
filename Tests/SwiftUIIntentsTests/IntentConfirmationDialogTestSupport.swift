@@ -2,7 +2,6 @@ import Combine
 import SwiftUI
 import Testing
 import ViewInspector
-import XCTest
 @testable import SwiftUIIntents
 
 #if os(macOS) || os(iOS)
@@ -19,12 +18,13 @@ struct PresentedActions<Actions: View>: View {
             if dialog.isPresented {
                 actions
                     .onAppear {
-                        dialog.appeared?.fulfill()
+                        dialog.appearances.send(())
                     }
                     .onDisappear {
-                        dialog.disappeared?.fulfill()
+                        dialog.disappearances.send(())
                     }
-                    .onReceive(dialog.press) { _ in
+                    .onReceive(dialog.press) { press in
+                        guard press != nil else { return }
                         do {
                             try actions.inspect().find(button: "Confirm").tap()
                         } catch {
@@ -39,9 +39,11 @@ struct PresentedActions<Actions: View>: View {
 @MainActor
 final class DialogPresentation: ObservableObject {
     @Published var isPresented = false
-    let press = PassthroughSubject<Void, Never>()
-    var appeared: XCTestExpectation?
-    var disappeared: XCTestExpectation?
+    // In case onAppear is delivered before onReceive subscribes, buffer the
+    // press for this presentation. show() clears it before a new presentation.
+    let press = CurrentValueSubject<Void?, Never>(nil)
+    let appearances = TestEvents<Void>()
+    let disappearances = TestEvents<Void>()
 
     var binding: Binding<Bool> {
         Binding(get: { self.isPresented }, set: { self.isPresented = $0 })
@@ -69,35 +71,25 @@ enum DialogFailure: Error {
 @MainActor
 final class DialogProbe {
     let hold: Bool
+    let started = TestEvents<String>()
+    let errors = TestEvents<DialogFailure>()
     var values: [String] = []
     var thrown: [DialogFailure] = []
-    var reported: [DialogFailure] = []
-    var errorReceived: XCTestExpectation?
-    private var started: XCTestExpectation?
-    private var gate: CheckedContinuation<Void, Never>?
+    private(set) var reported: [DialogFailure] = []
+    private var pending: [TestGate] = []
 
     init(hold: Bool = true) {
         self.hold = hold
     }
 
-    func expectStart() -> XCTestExpectation {
-        let expectation = XCTestExpectation(description: "Intent started")
-        started = expectation
-        return expectation
-    }
-
     func run(value: String, fails: Bool) async throws -> String {
         values.append(value)
-        if hold {
-            await withCheckedContinuation { continuation in
-                gate = continuation
-                started?.fulfill()
-                started = nil
-            }
-        } else {
-            started?.fulfill()
-            started = nil
+        let gate = hold ? TestGate() : nil
+        if let gate {
+            pending.append(gate)
         }
+        started.send(value)
+        try await gate?.wait()
         if fails {
             thrown.append(.rejected)
             throw DialogFailure.rejected
@@ -105,10 +97,16 @@ final class DialogProbe {
         return value
     }
 
+    func report(_ error: DialogFailure) {
+        reported.append(error)
+        errors.send(error)
+    }
+
     func release() {
-        let pending = gate
-        gate = nil
-        pending?.resume()
+        for gate in pending {
+            gate.open()
+        }
+        pending.removeAll()
     }
 }
 

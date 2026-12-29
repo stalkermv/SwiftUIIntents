@@ -1,33 +1,33 @@
-import Combine
 import SwiftUI
 import Testing
 import ViewInspector
-import XCTest
 @testable import SwiftUIIntents
 
 #if os(macOS) || os(iOS)
 @MainActor
-@Suite("Intent confirmation host and native dialog structure")
+@Suite("Intent confirmation host and native dialog structure", .timeLimit(.minutes(1)))
 struct IntentConfirmationDialogTests {
     @Test("Pressing the host action runs the intent once")
     func hostRunsOnce() async throws {
         let dialog = DialogPresentation()
         let probe = DialogProbe()
+        let completed = TestEvents<String>()
         let intent = DialogIntent(probe: probe, value: "confirmed")
         let view = fixture(dialog, intent: intent)
-        ViewHosting.host(view: view)
-        defer {
-            probe.release()
-            ViewHosting.expel()
-        }
+            .onChangeIntentValue(of: DialogIntent.self) { value, _ in
+                completed.send(value)
+            }
+        defer { probe.release() }
 
-        try await show(dialog)
-        let started = probe.expectStart()
-        dialog.press.send()
-        try #require(await received(started))
-        try await dismiss(dialog)
-        probe.release()
-        #expect(probe.values == ["confirmed"])
+        try await withHostedView(view) {
+            try await show(dialog)
+            dialog.press.send(())
+            try #require(await probe.started.next() == "confirmed")
+            try await dismiss(dialog)
+            probe.release()
+            try #require(await completed.next() == "confirmed")
+            #expect(probe.values == ["confirmed"])
+        }
     }
 
     @Test("The host reports errors after its simulated actions disappear, and can run again")
@@ -37,32 +37,25 @@ struct IntentConfirmationDialogTests {
         let intent = DialogIntent(probe: probe, value: "confirm", fails: true)
         let view = fixture(dialog, intent: intent)
             .onReceiveIntentError(of: DialogFailure.self) { error in
-                probe.reported.append(error)
-                probe.errorReceived?.fulfill()
+                probe.report(error)
+            }
+        defer { probe.release() }
+
+        try await withHostedView(view) {
+            for attempt in 1...2 {
+                try await show(dialog)
+                dialog.press.send(())
+                try #require(await probe.started.next() == "confirm")
+                try await dismiss(dialog)
+                #expect(!dialog.isPresented)
+                probe.release()
+                try #require(await probe.errors.next() == .rejected, "Attempt \(attempt) did not report the error")
             }
 
-        ViewHosting.host(view: view)
-        defer {
-            probe.release()
-            ViewHosting.expel()
+            #expect(probe.values == ["confirm", "confirm"])
+            #expect(probe.thrown == [.rejected, .rejected])
+            #expect(probe.reported == [.rejected, .rejected])
         }
-
-        for attempt in 1...2 {
-            try await show(dialog)
-            let started = probe.expectStart()
-            let failed = XCTestExpectation(description: "Error reached the presenting view")
-            probe.errorReceived = failed
-            dialog.press.send()
-            try #require(await received(started))
-            try await dismiss(dialog)
-            #expect(!dialog.isPresented)
-            probe.release()
-            #expect(await received(failed), "Attempt \(attempt) did not report the error")
-        }
-
-        #expect(probe.values == ["confirm", "confirm"])
-        #expect(probe.thrown == [.rejected, .rejected])
-        #expect(probe.reported == [.rejected, .rejected])
     }
 
     @Test("The host reports errors while its simulated actions remain mounted")
@@ -71,27 +64,20 @@ struct IntentConfirmationDialogTests {
         let probe = DialogProbe()
         let view = fixture(dialog, intent: DialogIntent(probe: probe, value: "control", fails: true))
             .onReceiveIntentError(of: DialogFailure.self) { error in
-                probe.reported.append(error)
-                probe.errorReceived?.fulfill()
+                probe.report(error)
             }
+        defer { probe.release() }
 
-        ViewHosting.host(view: view)
-        defer {
+        try await withHostedView(view) {
+            try await show(dialog)
+            dialog.press.send(())
+            try #require(await probe.started.next() == "control")
             probe.release()
-            ViewHosting.expel()
+
+            try #require(await probe.errors.next() == .rejected)
+            #expect(dialog.isPresented)
+            #expect(probe.reported == [.rejected])
         }
-
-        try await show(dialog)
-        let started = probe.expectStart()
-        let failed = XCTestExpectation(description: "Mounted action's error reached the hook")
-        probe.errorReceived = failed
-        dialog.press.send()
-        try #require(await received(started))
-        probe.release()
-
-        #expect(await received(failed))
-        #expect(dialog.isPresented)
-        #expect(probe.reported == [.rejected])
     }
 
     @Test("The public Boolean dialog dismissal binding clears without running an intent")
@@ -133,16 +119,12 @@ struct IntentConfirmationDialogTests {
         item.value = replacement
         let presentedIntent = try #require(item.capturedIntent)
         let dialog = DialogPresentation()
-        let function = UUID().uuidString
-        ViewHosting.host(view: fixture(dialog, intent: presentedIntent), function: function)
-        defer { ViewHosting.expel(function: function) }
-
-        try await show(dialog)
-        let started = probe.expectStart()
-        dialog.press.send()
-
-        try #require(await received(started))
-        #expect(probe.values == ["original choice"])
+        try await withHostedView(fixture(dialog, intent: presentedIntent)) {
+            try await show(dialog)
+            dialog.press.send(())
+            try #require(await probe.started.next() == "original choice")
+            #expect(probe.values == ["original choice"])
+        }
     }
 
     @Test("The public item's native dismissal binding clears the source without running an intent",
@@ -193,22 +175,14 @@ struct IntentConfirmationDialogTests {
     }
 
     private func show(_ dialog: DialogPresentation) async throws {
-        let appeared = XCTestExpectation(description: "Confirmation actions appeared")
-        dialog.appeared = appeared
+        dialog.press.send(nil)
         dialog.isPresented = true
-        try #require(await received(appeared))
+        try #require(await dialog.appearances.next() != nil)
     }
 
     private func dismiss(_ dialog: DialogPresentation) async throws {
-        let disappeared = XCTestExpectation(description: "Confirmation actions disappeared")
-        dialog.disappeared = disappeared
         dialog.isPresented = false
-        try #require(await received(disappeared))
-    }
-
-    private func received(_ expectation: XCTestExpectation) async -> Bool {
-        await XCTWaiter.fulfillment(of: [expectation], timeout: 5) == .completed
+        try #require(await dialog.disappearances.next() != nil)
     }
 }
-
 #endif
