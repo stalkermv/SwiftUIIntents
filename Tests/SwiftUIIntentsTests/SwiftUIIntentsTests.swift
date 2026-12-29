@@ -169,9 +169,10 @@ struct SwiftUIIntentsTests {
         #expect(result.1 == "right")
     }
 
-    @Test("onReceiveIntentError emits every repeated failure")
+    @Test("onReceiveIntentError emits every repeated failure", .timeLimit(.minutes(1)))
     func receiveIntentErrorEmitsEveryRepeatedFailure() async throws {
         let recorder = ErrorRecorder()
+        var events = recorder.receivedEvents.makeAsyncIterator()
         let model = ErrorPreferenceModel()
         let view = ErrorObservationHarness(model: model, recorder: recorder)
 
@@ -179,19 +180,13 @@ struct SwiftUIIntentsTests {
         defer { ViewHosting.expel() }
 
         model.emitSameError()
-        let firstEmissionArrived = await waitUntil {
-            recorder.receivedErrors.count == 1
-        }
-
-        #expect(firstEmissionArrived)
+        let firstEmission = await events.next()
+        try #require(firstEmission == SampleError.sameMessage.localizedDescription)
         #expect(recorder.receivedErrors == [SampleError.sameMessage.localizedDescription])
 
         model.emitSameError()
-        let secondEmissionArrived = await waitUntil {
-            recorder.receivedErrors.count == 2
-        }
-
-        #expect(secondEmissionArrived)
+        let secondEmission = await events.next()
+        try #require(secondEmission == SampleError.sameMessage.localizedDescription)
         #expect(
             recorder.receivedErrors
                 == [
@@ -202,28 +197,26 @@ struct SwiftUIIntentsTests {
         #expect(recorder.changedErrors == [SampleError.sameMessage.localizedDescription])
     }
 
-    @Test("onChange(of:initial:trigger:) runs on appear only with initial, and again on change")
+    @Test("onChange(of:initial:trigger:) runs on appear only with initial, and again on change",
+          .timeLimit(.minutes(1)))
     func onChangeTriggerExecutesIntent() async throws {
         let model = TriggerModel()
         let recorder = TriggerRecorder()
+        var executions = recorder.executions.makeAsyncIterator()
         let view = TriggerHarness(model: model, recorder: recorder)
 
         ViewHosting.host(view: view)
         defer { ViewHosting.expel() }
 
-        let initialExecutionArrived = await waitUntil {
-            recorder.count == 1
-        }
-
-        #expect(initialExecutionArrived)
+        let initialExecution = await executions.next()
+        try #require(initialExecution == 0)
+        #expect(recorder.count == 1)
 
         model.value = 1
 
-        let secondExecutionArrived = await waitUntil {
-            recorder.count == 2
-        }
-
-        #expect(secondExecutionArrived)
+        let secondExecution = await executions.next()
+        try #require(secondExecution == 1)
+        #expect(recorder.count == 2)
     }
 
     private func makeContext() -> IntentContextContainer {
@@ -234,7 +227,21 @@ struct SwiftUIIntentsTests {
 @MainActor
 private final class ErrorRecorder {
     var changedErrors: [String] = []
-    var receivedErrors: [String] = []
+    private(set) var receivedErrors: [String] = []
+
+    private let events = AsyncStream<String>.makeStream()
+
+    var receivedEvents: AsyncStream<String> { events.stream }
+
+    func receive(_ error: any Error) {
+        let description = error.localizedDescription
+        receivedErrors.append(description)
+        events.continuation.yield(description)
+    }
+
+    deinit {
+        events.continuation.finish()
+    }
 }
 
 @MainActor
@@ -252,7 +259,7 @@ private struct ErrorObservationHarness: View {
             }
         }
         .onReceiveIntentError { error in
-            recorder.receivedErrors.append(error.localizedDescription)
+            recorder.receive(error)
         }
     }
 }
@@ -270,10 +277,20 @@ private final class ErrorPreferenceModel: ObservableObject {
 
 @MainActor
 private final class TriggerRecorder {
-    var count = 0
+    private(set) var count = 0
 
-    func increment() {
+    // Buffer the initial run even if SwiftUI executes it during hosting.
+    private let events = AsyncStream<Int>.makeStream()
+
+    var executions: AsyncStream<Int> { events.stream }
+
+    func increment(value: Int) {
         count += 1
+        events.continuation.yield(value)
+    }
+
+    deinit {
+        events.continuation.finish()
     }
 }
 
@@ -289,7 +306,7 @@ private struct TriggerHarness: View {
 
     var body: some View {
         Text("Trigger \(model.value)")
-            .onChange(of: model.value, initial: true, trigger: CountingIntent(recorder: recorder))
+            .onChange(of: model.value, initial: true, trigger: CountingIntent(recorder: recorder, value: model.value))
     }
 }
 
@@ -317,9 +334,15 @@ private struct ContextAwareIntent: Intent {
 
 private struct CountingIntent: Intent {
     let recorder: TriggerRecorder
+    let value: Int
+
+    init(recorder: TriggerRecorder, value: Int = 0) {
+        self.recorder = recorder
+        self.value = value
+    }
 
     func perform(context _: Context) async throws -> String {
-        recorder.increment()
+        recorder.increment(value: value)
         return "done"
     }
 }

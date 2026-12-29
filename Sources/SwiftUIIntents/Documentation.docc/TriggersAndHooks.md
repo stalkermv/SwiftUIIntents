@@ -5,7 +5,8 @@ Run an intent from a view, and read what happened from the views above it.
 ## Triggers
 
 Every trigger runs an intent from a view and cancels the run when the view is
-removed. ``IntentButton``, ``IntentPicker`` and ``IntentCustomPicker`` disable
+removed. ``IntentButton``, ``IntentPicker``, ``IntentCustomPicker`` and the
+confirmation button of a <doc:ConfirmationDialogs> trigger disable
 themselves while the intent runs.
 
 ```swift
@@ -30,6 +31,11 @@ When SwiftUI hands over a value, pass a closure that builds the intent:
 ```
 
 The overloads that take an intent sit next to SwiftUI's own closure forms.
+
+### Confirming an action
+
+Use a <doc:ConfirmationDialogs> trigger to keep the intent on the presenting
+view, so closing the dialog does not stop reporting its result.
 
 ### Running again while a run is in flight
 

@@ -39,6 +39,21 @@ private struct SlowLongIntent: LongRunningIntent {
     }
 }
 
+/// Runs until the test opens its gate, so the test decides when the run ends.
+private struct GatedLongIntent: LongRunningIntent {
+    let counter: Counter
+    let gate: AsyncStream<Void>
+
+    func perform(context: Context) async throws -> String {
+        counter.runs += 1
+        for await _ in gate { break }
+        // A cancelled run leaves the gate early and must not count as finished.
+        try Task.checkCancellation()
+        counter.finished += 1
+        return "long"
+    }
+}
+
 private struct CleanupIntent: CancellableIntent {
     let counter: Counter
 
@@ -188,19 +203,22 @@ struct LongRunningTests {
     @Test("A long-running intent finishes after the task that runs it is cancelled")
     func longRunningSurvives() async {
         let counter = Counter()
+        let gate = AsyncStream<Void>.makeStream()
         let executor = IntentExecutor<String>()
         let task = Task { @MainActor in
-            await executor.perform(SlowLongIntent(counter: counter), context: makeContext())
+            await executor.perform(GatedLongIntent(counter: counter, gate: gate.stream), context: makeContext())
         }
         #expect(await waitFor { counter.runs == 1 })
-        #expect(LongRunningIntentRegistry.shared.activeIdentifiers.contains("SlowLongIntent"))
+        #expect(LongRunningIntentRegistry.shared.activeIdentifiers.contains("GatedLongIntent"))
 
         task.cancel()
+        gate.continuation.yield()
         await task.value
 
         #expect(counter.finished == 1)
         #expect(executor.phase == .finished)
-        #expect(LongRunningIntentRegistry.shared.activeIdentifiers.isEmpty)
+        // The registry is shared with the tests that run at the same time.
+        #expect(!LongRunningIntentRegistry.shared.activeIdentifiers.contains("GatedLongIntent"))
     }
 
     @Test("A handle still cancels a long-running intent")

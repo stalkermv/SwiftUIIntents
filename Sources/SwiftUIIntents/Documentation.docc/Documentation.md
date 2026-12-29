@@ -90,6 +90,7 @@ struct ComposerView: View {
 
 - <doc:GettingStarted>
 - <doc:TriggersAndHooks>
+- <doc:ConfirmationDialogs>
 - <doc:LongRunningIntents>
 - <doc:IntentComposition>
 - <doc:ErrorHandling>
