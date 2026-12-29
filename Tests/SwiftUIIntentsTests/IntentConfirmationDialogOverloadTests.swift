@@ -91,4 +91,74 @@ struct IntentConfirmationDialogOverloadTests {
             Button("Confirm") {}
         }
     }
+
+    @Test("Literal, interpolated and resource titles compile with trailing closures")
+    func trailingClosureTitleRanking() {
+        let view = Text("Presenter")
+        let isPresented = Binding.constant(true)
+        let item = Binding<Int?>.constant(42)
+        let intent: EmptyIntent? = EmptyIntent()
+        let makeIntent: (Int) -> EmptyIntent? = { _ in EmptyIntent() }
+        let count = 42
+
+        _ = view.confirmationDialog("Confirm?", isPresented: isPresented, trigger: intent) {
+            Text("Confirm")
+        }
+        _ = view.confirmationDialog("Confirm \(count)?", isPresented: isPresented, trigger: intent) {
+            Text("Confirm")
+        }
+        _ = view.confirmationDialog("Confirm \(count)?", isPresented: isPresented, trigger: intent) {
+            Text("Confirm")
+        } message: {
+            Text("Message")
+        }
+        _ = view.confirmationDialog(
+            "Confirm \(count)?", isPresented: isPresented, presenting: count, trigger: makeIntent
+        ) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog("Confirm \(count)?", item: item, trigger: makeIntent) { value in
+            Text("Confirm \(value)")
+        }
+
+        _ = view.confirmationDialog(
+            "Confirm?" as LocalizedStringResource, isPresented: isPresented, trigger: intent
+        ) {
+            Text("Confirm")
+        }
+        _ = view.confirmationDialog(
+            "Confirm \(count)?" as LocalizedStringResource, isPresented: isPresented, trigger: intent
+        ) {
+            Text("Confirm")
+        } message: {
+            Text("Message")
+        }
+        _ = view.confirmationDialog(
+            "Confirm?" as LocalizedStringResource, isPresented: isPresented,
+            presenting: count, trigger: makeIntent
+        ) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog(
+            "Confirm?" as LocalizedStringResource, item: item, trigger: makeIntent
+        ) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog(
+            Text("Confirm?"), isPresented: isPresented, presenting: count, trigger: makeIntent
+        ) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog(Text("Confirm?"), item: item, trigger: makeIntent) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog(
+            String("Confirm?"), isPresented: isPresented, presenting: count, trigger: makeIntent
+        ) { value in
+            Text("Confirm \(value)")
+        }
+        _ = view.confirmationDialog(String("Confirm?"), item: item, trigger: makeIntent) { value in
+            Text("Confirm \(value)")
+        }
+    }
 }

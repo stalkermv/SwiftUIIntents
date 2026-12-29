@@ -22,9 +22,9 @@ extension View {
     ) -> some View {
         confirmationDialog(
             title, isPresented: isPresented, titleVisibility: titleVisibility,
-            trigger: intent, role: role, handle: handle, label: label
-        ) {
-            EmptyView()
+            presenting: (), trigger: { _ in intent }, role: role, handle: handle
+        ) { _ in
+            label()
         }
     }
 
@@ -66,11 +66,15 @@ extension View {
         handle: IntentHandle<I>? = nil,
         @ViewBuilder label: @escaping (Value) -> Label
     ) -> some View {
-        confirmationDialog(
-            title, isPresented: isPresented, titleVisibility: titleVisibility,
-            presenting: data, trigger: trigger, role: role, handle: handle, label: label
-        ) { _ in
-            EmptyView()
+        IntentConfirmationHost(handle: handle) { action in
+            confirmationDialog(
+                title, isPresented: isPresented,
+                titleVisibility: titleVisibility, presenting: data
+            ) { value in
+                action.button(trigger(value), role: role) {
+                    label(value)
+                }
+            }
         }
     }
 
@@ -78,8 +82,8 @@ extension View {
     /// button, intent and message.
     ///
     /// As in SwiftUI, the data should not change while the dialog is presented.
-    /// The confirmation uses the value supplied by the presentation, not a later
-    /// value from its source.
+    /// An action uses the value supplied when SwiftUI builds it, rather than
+    /// reading a later value from its source.
     public func confirmationDialog<Value, I: Intent, Label: View, Message: View>(
         _ title: Text,
         isPresented: Binding<Bool>,
@@ -108,7 +112,7 @@ extension View {
     /// Presents a confirmation dialog for a non-nil `item`.
     ///
     /// SwiftUI clears the binding on dismissal. A confirmation still runs the
-    /// intent built for the item shown when the dialog was presented.
+    /// intent built from the item supplied to its action builder.
     public func confirmationDialog<Value, I: Intent, Label: View>(
         _ title: Text,
         item: Binding<Value?>,
@@ -119,17 +123,16 @@ extension View {
         @ViewBuilder label: @escaping (Value) -> Label
     ) -> some View {
         confirmationDialog(
-            title, item: item, titleVisibility: titleVisibility,
+            title, isPresented: item.isPresentingIntentConfirmation,
+            titleVisibility: titleVisibility, presenting: item.wrappedValue,
             trigger: trigger, role: role, handle: handle, label: label
-        ) { _ in
-            EmptyView()
-        }
+        )
     }
 
     /// Presents a confirmation dialog with a message for a non-nil `item`.
     ///
-    /// The intent, label and message use the presented item, even if the binding
-    /// is cleared or changes by the time the button action runs.
+    /// The intent, label and message use the item SwiftUI supplies to their
+    /// builders, rather than reading the binding at the moment of confirmation.
     public func confirmationDialog<Value, I: Intent, Label: View, Message: View>(
         _ title: Text,
         item: Binding<Value?>,

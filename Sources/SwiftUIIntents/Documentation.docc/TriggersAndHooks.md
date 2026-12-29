@@ -5,7 +5,8 @@ Run an intent from a view, and read what happened from the views above it.
 ## Triggers
 
 Every trigger runs an intent from a view and cancels the run when the view is
-removed. ``IntentButton``, ``IntentPicker`` and ``IntentCustomPicker`` disable
+removed. ``IntentButton``, ``IntentPicker``, ``IntentCustomPicker`` and the
+confirmation button of a <doc:ConfirmationDialogs> trigger disable
 themselves while the intent runs.
 
 ```swift

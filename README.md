@@ -93,9 +93,10 @@ Every trigger runs an intent from a view and cancels the run when the view is re
 The overloads that take an intent sit next to SwiftUI's closure forms, so
 `.onSubmit { … }` and `.onSubmit(of: .text, SaveIntent())` both work.
 
-`IntentButton`, `IntentPicker` and `IntentCustomPicker` disable themselves while the intent runs. None draws a
-progress indicator: while an intent runs, `isLoading` is `true` in the environment, and your
-label or `ButtonStyle` draws whatever it wants.
+`IntentButton`, `IntentPicker`, `IntentCustomPicker` and the confirmation dialog button
+disable themselves while the intent runs. None draws a progress indicator: while an
+intent runs, `isLoading` is `true` in the environment, and your label or `ButtonStyle`
+draws whatever it wants.
 
 ### Confirming an action
 
@@ -112,7 +113,8 @@ label or `ButtonStyle` draws whatever it wants.
 
 The button defaults to the destructive role; SwiftUI supplies the dismiss
 action. The intent keeps reporting to the presenting view after the dialog
-closes. A `nil` intent disables the button. There are also
+closes. Apply reporting hooks after the modifier, as above. A `nil` intent
+disables the button, as does reopening the dialog while the intent runs. There are also
 `isPresented:presenting:` and `item:` forms that build the intent from the
 presented value.
 

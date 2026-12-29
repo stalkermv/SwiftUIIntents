@@ -28,17 +28,30 @@ confirmation. SwiftUI supplies the dismiss action, which runs no intent.
 A `nil` intent disables the confirmation button.
 
 The presenting view owns the run, so closing the dialog does not cancel it
-or remove its reporting. Apply value, phase and error hooks to that view or
-an ancestor, just as for other intent triggers. A second confirmation while
-the run is in flight is ignored. Removing the presenting view cancels the
-run unless it is a ``LongRunningIntent``. To cancel it directly, pass an
-``IntentHandle`` as `handle:`.
+or remove its reporting. Apply value, phase and error hooks after the
+`.confirmationDialog` modifier, as shown above, or on an ancestor that wraps
+its result. Reopening the dialog while a run is in flight shows a disabled
+confirmation button, and `isLoading` is set in the environment. A second
+confirmation is ignored while the run is active. Removing the presenting
+view cancels the run unless it is a ``LongRunningIntent``. To cancel it
+directly, pass an ``IntentHandle`` as `handle:`.
+
+Like other trigger modifiers, `.confirmationDialog` reports its own run in
+place of the reports from triggers inside the view it is applied to. Put it on
+a view that contains no other trigger, or beside other triggers in a separate
+background view.
+
+The intent and its environment are the values captured for the presentation.
+SwiftUI may keep the existing button while a dialog is open; do not rely on
+changes to the intent, environment or presented data refreshing that button.
+Dismiss the dialog and present it again to use new values.
 
 ## Confirm an item
 
 Pass an optional item binding and build the intent, label and message from the
-value SwiftUI presents. The action uses that value, not the binding's value
-when it runs. SwiftUI clears the binding when the dialog is dismissed.
+value SwiftUI presents. Each action uses the value supplied when SwiftUI
+builds it, not a later read of the binding at the moment it runs. SwiftUI
+clears the binding when the dialog is dismissed.
 
 ```swift
 .confirmationDialog(
